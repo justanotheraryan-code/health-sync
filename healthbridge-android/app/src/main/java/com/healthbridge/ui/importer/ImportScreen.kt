@@ -93,7 +93,7 @@ fun ImportScreen(
     // sometimes reported as octet-stream by the OS, so the real archive sniffing
     // (export.xml present?) is what actually gates the CTA.
     val pickLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument,
+        contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         // Take a persistable read permission so we can re-open the export across process death

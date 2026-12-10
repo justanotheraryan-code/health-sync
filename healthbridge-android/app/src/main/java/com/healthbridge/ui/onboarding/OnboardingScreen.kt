@@ -1,3 +1,6 @@
+// HorizontalPager / rememberPagerState are @ExperimentalFoundationApi in Compose BOM 2024.02.
+@file:OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+
 package com.healthbridge.ui.onboarding
 
 import androidx.compose.foundation.background

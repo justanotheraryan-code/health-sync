@@ -1,21 +1,26 @@
 <?xml version="1.0" encoding="utf-8"?>
-<resources>
+<resources xmlns:tools="http://schemas.android.com/tools">
 
     <!--
       Minimal launch / host theme.
       All real styling is done in Compose (Material3) at runtime; this theme only
       controls the window chrome before the first Compose frame is drawn.
       NO action bar, dark window background to avoid a white flash on launch.
+
+      Parent is the PLATFORM theme on purpose: Theme.Material3.* XML themes live in the
+      com.google.android.material (Material Components) library, which this Compose-only app
+      does not depend on — referencing them failed resource linking.
     -->
-    <style name="Theme.HealthBridge" parent="Theme.Material3.DayNight.NoActionBar">
+    <style name="Theme.HealthBridge" parent="android:Theme.Material.NoActionBar">
         <item name="android:windowBackground">@color/background_dark</item>
         <item name="android:statusBarColor">@color/background_dark</item>
         <item name="android:navigationBarColor">@color/background_dark</item>
         <item name="android:windowLightStatusBar">false</item>
-        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:windowLightNavigationBar" tools:targetApi="27">false</item>
 
-        <!-- Match Material3 accent to the app's TealAccent token. -->
-        <item name="colorPrimary">@color/teal_accent</item>
+        <!-- Match the platform accent to the app's TealAccent token. -->
+        <item name="android:colorPrimary">@color/teal_accent</item>
+        <item name="android:colorAccent">@color/teal_accent</item>
     </style>
 
 </resources>

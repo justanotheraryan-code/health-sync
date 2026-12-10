@@ -91,23 +91,68 @@ fun DeltaReviewScreen(
     fileUri: String = "",
     // Sample default keeps @Preview working; overridden by the real VM delta when [vm] != null.
     delta: DeltaResult = sampleDeltaResult,
-    // Per-type expanded item samples for preview. Real per-record hydration is OPTIONAL for the MVP
-    // (buildItemsForType returns empty -> "Item preview unavailable.").
+    // Per-type expanded items. The sample default exists ONLY for @Preview; when [vm] is set the
+    // screen renders the real records from the VM and never falls back to sample data.
     itemsByType: Map<HealthDataType, List<DeltaItem>> = sampleItemsByType,
     // When non-null, the real engine delta (computed during Processing) is read from the shared VM.
     vm: SyncViewModel? = null,
 ) {
-    // Prefer the VM's computed delta when present; while it's still null (e.g. process death landed
-    // straight on Delta), fall back to the provided/sample delta so the screen always renders.
-    val vmDelta = vm?.delta?.collectAsState()?.value
-    val effectiveDelta = vmDelta ?: delta
+    if (vm == null) {
+        DeltaReviewContent(onBack = onBack, onWrite = onWrite, delta = delta, itemsByType = itemsByType)
+        return
+    }
+
+    val vmDelta by vm.delta.collectAsState()
+    val vmItems by vm.previewItems.collectAsState()
+    val realDelta = vmDelta
+    if (realDelta == null) {
+        // No analyzed delta in memory (e.g. the process was killed while this screen was open).
+        // Never show sample numbers here: they would misrepresent what is about to be written.
+        DeltaExpiredState(onStartOver = onBack)
+        return
+    }
 
     DeltaReviewContent(
         onBack = onBack,
         onWrite = onWrite,
-        delta = effectiveDelta,
-        itemsByType = itemsByType,
+        delta = realDelta,
+        itemsByType = vmItems,
     )
+}
+
+/**
+ * Shown when Delta Review is reached without an analyzed delta in memory. The analyzed records live
+ * only in the ViewModel (they are too large to persist through nav), so the safe path is to re-run.
+ */
+@Composable
+private fun DeltaExpiredState(onStartOver: () -> Unit) {
+    HbScaffold(
+        title = "Review Changes",
+        onBack = onStartOver,
+        footer = {
+            HbPrimaryButton(text = "Start the import again", onClick = onStartOver)
+        },
+    ) {
+        Spacer(Modifier.height(24.dp))
+        HbCard {
+            Text(
+                text = "This review has expired",
+                color = TextPrimary,
+                fontFamily = FontFamily.Default,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 16.sp,
+            )
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = "Android closed HealthBridge in the background, so the scanned records are no " +
+                    "longer in memory. Nothing was written to Health Connect. Pick the export again " +
+                    "to re-scan it — already-synced records will still be skipped.",
+                color = TextSecondary,
+                fontFamily = FontFamily.Default,
+                fontSize = 14.sp,
+            )
+        }
+    }
 }
 
 /**
@@ -309,7 +354,6 @@ private fun DeltaTypeRow(
                 Spacer(Modifier.height(8.dp))
 
                 if (items.isEmpty()) {
-                    // TODO: hydrate per-record detail from the parser for this type.
                     Text(
                         text = "Item preview unavailable.",
                         color = TextTertiary,
@@ -480,7 +524,7 @@ private fun TypeIcon(type: HealthDataType) {
  * This is intentionally a thin UI struct (not the domain model) so the breakdown
  * list never needs to reach back into [com.healthbridge.parser.AppleHealthRecord]
  * or [WorkoutDetail] formatting concerns. The real call site builds these from the
- * parsed records — see [buildItemsForType].
+ * parsed records — see [DeltaPreview.build].
  *
  * @param title    primary line (e.g. "Running", or "9:41 AM").
  * @param subtitle secondary line (e.g. "32 min · 412 kcal" for workouts).
@@ -491,20 +535,6 @@ data class DeltaItem(
     val subtitle: String = "",
     val trailing: String = "",
 )
-
-/**
- * Builds the READ-ONLY [DeltaItem] preview list for a given type.
- *
- * For [HealthDataType.WORKOUT] this should map each [WorkoutDetail] to a row with
- * activity type as the title and "duration · calories" as the subtitle.
- */
-@Suppress("UNUSED_PARAMETER")
-fun buildItemsForType(type: HealthDataType): List<DeltaItem> {
-    // TODO: project real parsed records (AppleHealthRecord / WorkoutDetail) into
-    //       DeltaItem rows for this type. Workouts -> title=activityType,
-    //       subtitle="<duration> · <calories> kcal".
-    return emptyList()
-}
 
 // ---------------------------------------------------------------------------
 // Number formatting (thousands separators on data values).

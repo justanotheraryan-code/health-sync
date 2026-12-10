@@ -11,13 +11,17 @@ import com.healthbridge.parser.HealthDataType
 import com.healthbridge.parser.SyncSession
 import com.healthbridge.sync.SyncEngine
 import com.healthbridge.sync.SyncProgress
+import com.healthbridge.ui.delta.DeltaItem
+import com.healthbridge.ui.delta.DeltaPreview
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * SyncViewModel — owns the single [SyncEngine] for the whole import flow and the two-phase,
@@ -63,6 +67,13 @@ class SyncViewModel(app: Application) : AndroidViewModel(app) {
     /** Set once phase 1 produces a [SyncProgress.DeltaReady]. Starts null. */
     val delta: StateFlow<DeltaResult?> = _delta.asStateFlow()
 
+    private val _previewItems = MutableStateFlow<Map<HealthDataType, List<DeltaItem>>>(emptyMap())
+    /**
+     * Read-only preview rows of the REAL new records, per type (newest first), for the Delta
+     * Review screen's expandable rows. Empty until phase 1 completes.
+     */
+    val previewItems: StateFlow<Map<HealthDataType, List<DeltaItem>>> = _previewItems.asStateFlow()
+
     // ── Cached handoff between phases (NOT passed through nav) ──────────────────────────────────
     private var newRecords: List<AppleHealthRecord> = emptyList()
     private var lastUri: Uri? = null
@@ -72,6 +83,9 @@ class SyncViewModel(app: Application) : AndroidViewModel(app) {
 
     /** The in-flight phase-1 job, so Cancel / a new import can actually stop it. */
     private var analyzeJob: Job? = null
+
+    /** The in-flight phase-2 job; guards against starting the same write twice. */
+    private var writeJob: Job? = null
 
     /** Number of NEW records computed by phase 1 (for screens that show it). */
     val newRecordCount: Int get() = newRecords.size
@@ -94,6 +108,7 @@ class SyncViewModel(app: Application) : AndroidViewModel(app) {
         analyzeJob?.cancel()
         _progress.value = null
         _delta.value = null
+        _previewItems.value = emptyMap()
         newRecords = emptyList()
 
         lastUri = uri
@@ -112,6 +127,10 @@ class SyncViewModel(app: Application) : AndroidViewModel(app) {
                 newRecords = result.newRecords
                 sourceFilename = result.sourceFilename
                 startedAt = result.startedAt
+                // Sorting up to ~100k records per type is CPU work: keep it off the main thread.
+                _previewItems.value = withContext(Dispatchers.Default) {
+                    DeltaPreview.build(result.newRecords)
+                }
                 _delta.value = result.delta
                 _progress.value = SyncProgress.DeltaReady(result.delta)
             } catch (e: CancellationException) {
@@ -131,6 +150,7 @@ class SyncViewModel(app: Application) : AndroidViewModel(app) {
         analyzeJob = null
         _progress.value = null
         _delta.value = null
+        _previewItems.value = emptyMap()
         newRecords = emptyList()
         lastUri = null
     }
@@ -144,7 +164,19 @@ class SyncViewModel(app: Application) : AndroidViewModel(app) {
      * "Done" path still terminates cleanly.
      */
     fun confirmWrite() {
-        viewModelScope.launch {
+        // Idempotent: the Delta button AND the Writing screen's resume-after-process-death effect
+        // can both call this. Two concurrent writes of the same records would double the inserts
+        // and log the session twice, so only the first call (per analyzed delta) may start one.
+        if (writeJob?.isActive == true) return
+        when (_progress.value) {
+            is SyncProgress.Writing, is SyncProgress.Done -> return
+            else -> Unit
+        }
+        if (newRecords.isNotEmpty()) {
+            // Publish synchronously so a caller racing this one already sees "writing".
+            _progress.value = SyncProgress.Writing(written = 0, total = newRecords.size)
+        }
+        writeJob = viewModelScope.launch {
             val runStartedAt = if (startedAt != 0L) startedAt else System.currentTimeMillis()
             val skipped = _delta.value?.skippedTotal ?: 0
 
@@ -182,7 +214,8 @@ class SyncViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Re-runs the write for failed batches (delegates to the writer's retry path). */
     fun retry() {
-        viewModelScope.launch {
+        if (writeJob?.isActive == true) return
+        writeJob = viewModelScope.launch {
             engine.runRetry(
                 sourceFilename = sourceFilename,
                 startedAt = if (startedAt != 0L) startedAt else System.currentTimeMillis(),
@@ -194,8 +227,11 @@ class SyncViewModel(app: Application) : AndroidViewModel(app) {
     fun reset() {
         analyzeJob?.cancel()
         analyzeJob = null
+        writeJob?.cancel()
+        writeJob = null
         _progress.value = null
         _delta.value = null
+        _previewItems.value = emptyMap()
         newRecords = emptyList()
         lastUri = null
         enabledTypes = emptySet()

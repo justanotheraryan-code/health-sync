@@ -104,7 +104,13 @@ data class AppleHealthRecord(
      * [androidx.health.connect.client.records.ExerciseSessionRecord], and so the fingerprint can
      * include the activity subtype (two distinct workouts in the same time window must not collide).
      */
-    val workoutDetail: WorkoutDetail? = null
+    val workoutDetail: WorkoutDetail? = null,
+    /**
+     * Raw string `value` of a CATEGORY sample, e.g. `HKCategoryValueSleepAnalysisAsleepDeep` for
+     * [HealthDataType.SLEEP] (quantity samples use [value] instead). Like [value], it is NOT part
+     * of the fingerprint.
+     */
+    val categoryValue: String? = null,
 )
 
 /**
@@ -158,3 +164,34 @@ data class SyncSession(
     val recordsSkipped: Int,
     val status: String
 )
+
+/**
+ * Apple's sleep-analysis category values (`HKCategoryValueSleepAnalysis*`). Since iOS 16 the Apple
+ * Watch records one sample per stage, so a single night arrives as dozens of SleepAnalysis records
+ * (InBed + Core/Deep/REM/Awake). [com.healthbridge.healthconnect.RecordGrouping] stitches them back
+ * into one Health Connect sleep session with stages.
+ */
+enum class SleepStage {
+    IN_BED, AWAKE, ASLEEP, CORE, DEEP, REM, UNKNOWN;
+
+    /** True for stages that mean the user was actually asleep. */
+    val isAsleep: Boolean get() = this == ASLEEP || this == CORE || this == DEEP || this == REM
+
+    companion object {
+        private const val PREFIX = "HKCategoryValueSleepAnalysis"
+
+        /** Resolves an export `value` (identifier string, or the legacy numeric raw value). */
+        fun fromApple(value: String?): SleepStage {
+            if (value.isNullOrBlank()) return UNKNOWN
+            return when (value.removePrefix(PREFIX)) {
+                "InBed", "0" -> IN_BED
+                "Asleep", "AsleepUnspecified", "1" -> ASLEEP
+                "Awake", "2" -> AWAKE
+                "AsleepCore", "3" -> CORE
+                "AsleepDeep", "4" -> DEEP
+                "AsleepREM", "5" -> REM
+                else -> UNKNOWN
+            }
+        }
+    }
+}

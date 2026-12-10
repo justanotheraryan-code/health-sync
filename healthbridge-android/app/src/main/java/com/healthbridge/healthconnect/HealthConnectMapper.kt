@@ -13,11 +13,14 @@ import androidx.health.connect.client.records.metadata.Metadata
 import androidx.health.connect.client.units.Energy
 import com.healthbridge.parser.AppleHealthRecord
 import com.healthbridge.parser.HealthDataType
+import com.healthbridge.parser.SleepStage
 import com.healthbridge.parser.WorkoutDetail
 import com.healthbridge.parser.WorkoutTypeMapper
+import java.security.MessageDigest
 import java.time.Instant
 import java.time.ZoneId
 import java.time.ZoneOffset
+import kotlin.math.roundToLong
 
 /**
  * Converts normalized [AppleHealthRecord]s into Google Health Connect
@@ -91,6 +94,24 @@ object HealthConnectMapper {
      * (non-workout) records dominate, so callers that have no [WorkoutDetail] map can use this.
      * Records that fail to map (return null) are dropped.
      */
+    /**
+     * Maps one write group from [RecordGrouping.plan] to ONE Health Connect record:
+     *  - SLEEP: a single [SleepSessionRecord] spanning the group, with stages rebuilt from members.
+     *  - HEART_RATE: a single [HeartRateRecord] series holding every member as a sample.
+     *  - anything else: a one-member group, mapped exactly as [map] does.
+     *
+     * @return null when nothing insertable can be built (e.g. no valid samples).
+     */
+    fun mapGroup(group: List<AppleHealthRecord>): Record? {
+        if (group.isEmpty()) return null
+        val first = group.first()
+        return when (first.type) {
+            HealthDataType.SLEEP -> mapSleepSession(group)
+            HealthDataType.HEART_RATE -> mapHeartRateSeries(group)
+            else -> if (group.size == 1) map(first) else null
+        }
+    }
+
     fun mapAll(records: List<AppleHealthRecord>): List<Record> =
         records.mapNotNull { map(it, workout = null) }
 
@@ -166,6 +187,79 @@ object HealthConnectMapper {
             metadata = metadataFor(record),
         )
 
+    /**
+     * One night (or nap) as one session. Apple's InBed samples only widen the session window; the
+     * asleep/awake samples become stages. Health Connect rejects overlapping stages, so each stage
+     * is clipped to start no earlier than the previous one ended (and dropped if that empties it).
+     */
+    private fun mapSleepSession(group: List<AppleHealthRecord>): Record {
+        val first = group.first()
+        val sessionStart = group.minOf { it.startDate }
+        val sessionEnd = group.maxOf { it.endDate }.endStrictlyAfter(sessionStart)
+
+        val stages = ArrayList<SleepSessionRecord.Stage>()
+        var cursor: Instant = sessionStart
+        group
+            .map { it to SleepStage.fromApple(it.categoryValue) }
+            .filter { (_, stage) -> stage != SleepStage.IN_BED }
+            .sortedWith(compareBy({ it.first.startDate }, { it.first.endDate }))
+            .forEach { (r, stage) ->
+                val start = maxOf(r.startDate, cursor)
+                val end = minOf(r.endDate, sessionEnd)
+                if (end.isAfter(start)) {
+                    stages += SleepSessionRecord.Stage(startTime = start, endTime = end, stage = hcStageOf(stage))
+                    cursor = end
+                }
+            }
+
+        return SleepSessionRecord(
+            startTime = sessionStart,
+            startZoneOffset = offsetAt(sessionStart),
+            endTime = sessionEnd,
+            endZoneOffset = offsetAt(sessionEnd),
+            // An InBed-only group (e.g. iPhone bedtime schedule, no watch) stays a flat session.
+            stages = stages,
+            metadata = metadataForGroup(group, first),
+        )
+    }
+
+    private fun hcStageOf(stage: SleepStage): Int = when (stage) {
+        SleepStage.AWAKE -> SleepSessionRecord.STAGE_TYPE_AWAKE
+        SleepStage.ASLEEP -> SleepSessionRecord.STAGE_TYPE_SLEEPING
+        SleepStage.CORE -> SleepSessionRecord.STAGE_TYPE_LIGHT
+        SleepStage.DEEP -> SleepSessionRecord.STAGE_TYPE_DEEP
+        SleepStage.REM -> SleepSessionRecord.STAGE_TYPE_REM
+        SleepStage.IN_BED -> SleepSessionRecord.STAGE_TYPE_AWAKE_IN_BED
+        SleepStage.UNKNOWN -> SleepSessionRecord.STAGE_TYPE_UNKNOWN
+    }
+
+    /**
+     * Many instantaneous Apple samples as one Health Connect series. Samples outside Health
+     * Connect's accepted range (1..300 bpm) are dropped rather than failing the whole batch.
+     */
+    private fun mapHeartRateSeries(group: List<AppleHealthRecord>): Record? {
+        val samples = group
+            .sortedBy { it.startDate }
+            .mapNotNull { r ->
+                val bpm = r.value?.roundToLong() ?: return@mapNotNull null
+                if (bpm !in MIN_BPM..MAX_BPM) return@mapNotNull null
+                HeartRateRecord.Sample(time = r.startDate, beatsPerMinute = bpm)
+            }
+        if (samples.isEmpty()) return null
+
+        val start = samples.first().time
+        // Series end is exclusive-safe: strictly after the last sample's timestamp.
+        val end = samples.last().time.plusMillis(1)
+        return HeartRateRecord(
+            startTime = start,
+            startZoneOffset = offsetAt(start),
+            endTime = end,
+            endZoneOffset = offsetAt(end),
+            samples = samples,
+            metadata = metadataForGroup(group, group.first()),
+        )
+    }
+
     private fun mapActiveEnergy(record: AppleHealthRecord): Record? {
         val kcal = record.value ?: return null
         return ActiveCaloriesBurnedRecord(
@@ -238,6 +332,27 @@ object HealthConnectMapper {
      * NOTE: verify-against-SDK — [Device]'s constructor params (`manufacturer`, `model`, `type`)
      *   are stable across the 1.1.0 alphas; `type` takes a `Device.TYPE_*` Int constant.
      */
+    /**
+     * Metadata for a grouped record. A one-member group keeps the per-record id ([metadataFor]),
+     * so non-grouped data keeps its exact pre-grouping ids. A multi-member id is a hash of ALL
+     * member identities: stable across retries (Health Connect upserts the same id instead of
+     * duplicating), yet different from any earlier, smaller group covering the same hour/night —
+     * so a later import can never overwrite samples written by a previous one.
+     */
+    private fun metadataForGroup(group: List<AppleHealthRecord>, representative: AppleHealthRecord): Metadata {
+        if (group.size == 1) return metadataFor(representative)
+        val digest = MessageDigest.getInstance("SHA-256")
+        group
+            .map { clientRecordIdFor(it) }
+            .sorted()
+            .forEach { digest.update(it.toByteArray(Charsets.UTF_8)); digest.update(0) }
+        val hash = digest.digest().joinToString("") { "%02x".format(it) }.take(32)
+        return Metadata(
+            clientRecordId = "${representative.type.name}|group|$hash",
+            device = deviceFor(representative),
+        )
+    }
+
     private fun deviceFor(record: AppleHealthRecord): Device {
         val raw = record.device?.trim().orEmpty()
         val type = when {
@@ -280,6 +395,9 @@ object HealthConnectMapper {
      * exports frequently carry instantaneous (start == end) samples that would otherwise throw
      * inside insertRecords and fail the entire 500-record batch.
      */
+    private const val MIN_BPM = 1L
+    private const val MAX_BPM = 300L
+
     private fun Instant.endStrictlyAfter(start: Instant): Instant =
         if (this.isAfter(start)) this else start.plusMillis(1)
 }

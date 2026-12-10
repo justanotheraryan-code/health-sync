@@ -13,9 +13,11 @@ import kotlin.coroutines.cancellation.CancellationException
  * batch that produced it has been confirmed by the Health Connect client.
  *
  * Contract / ordering guarantees:
- *  1. Records are inserted in batches of [BATCH_SIZE] (Health Connect rejects inserts larger
- *     than 500 records in a single call).
- *  2. We map each [AppleHealthRecord] -> Health Connect [Record] via [mapper] before writing.
+ *  1. Source samples are first grouped by [RecordGrouping.plan] (one night of sleep -> one
+ *     session with stages, an hour of heart rate -> one series, everything else 1:1); groups are
+ *     inserted in batches of at most [BATCH_SIZE] Health Connect records (the platform limit)
+ *     and [MAX_SAMPLES_PER_BATCH] source samples.
+ *  2. We map each group -> ONE Health Connect [Record] via [HealthConnectMapper.mapGroup].
  *  3. After [HealthConnectClient.insertRecords] returns successfully for a batch, and the
  *     response is verified (one returned UID per inserted record), we persist the matching
  *     fingerprints via [fingerprintEngine]. If the write throws, NO fingerprints are written
@@ -77,11 +79,15 @@ class HealthConnectWriter(
         var failed = 0
         val writtenByType = LinkedHashMap<HealthDataType, Int>()
 
-        records.chunked(BATCH_SIZE).forEachIndexed { chunkIndex, chunk ->
+        // Group samples into the Health Connect records they become (sleep sessions, heart-rate
+        // series, else 1:1), then batch those groups. Progress/tallies stay in SOURCE records so
+        // they line up with the delta the user reviewed.
+        val groups = RecordGrouping.plan(records)
+        chunkGroups(groups).forEachIndexed { chunkIndex, chunk ->
             val batch = buildBatch(chunkIndex, chunk)
             val ok = writeBatch(batch)
             if (ok) {
-                written += batch.hcRecords.size
+                written += batch.source.size
                 batch.tallyInto(writtenByType)
             } else {
                 failed += batch.source.size
@@ -125,7 +131,7 @@ class HealthConnectWriter(
         toRetry.forEach { batch ->
             val ok = writeBatch(batch)
             if (ok) {
-                written += batch.hcRecords.size
+                written += batch.source.size
                 batch.tallyInto(writtenByType)
             } else {
                 failed += batch.source.size
@@ -156,24 +162,47 @@ class HealthConnectWriter(
     }
 
     /**
-     * Map a source chunk into a [Batch], pairing each HC record with its fingerprint entity so
-     * the two stay index-aligned. Records that fail to map are dropped from the batch (a mapper
-     * returning null signals an unsupported/edge-case record we intentionally skip).
+     * Splits write groups into insert batches bounded by BOTH [BATCH_SIZE] Health Connect records
+     * and [MAX_SAMPLES_PER_BATCH] source samples — a batch of 500 heart-rate series could otherwise
+     * carry 250k samples and exceed the Binder transaction limit.
      */
-    private fun buildBatch(index: Int, chunk: List<AppleHealthRecord>): Batch {
-        val hcRecords = ArrayList<Record>(chunk.size)
-        val source = ArrayList<AppleHealthRecord>(chunk.size)
-        val fingerprints = ArrayList<Pair<String, AppleHealthRecord>>(chunk.size)
+    private fun chunkGroups(groups: List<List<AppleHealthRecord>>): List<List<List<AppleHealthRecord>>> {
+        val batches = ArrayList<List<List<AppleHealthRecord>>>()
+        var current = ArrayList<List<AppleHealthRecord>>()
+        var samples = 0
+        for (group in groups) {
+            if (current.isNotEmpty() &&
+                (current.size >= BATCH_SIZE || samples + group.size > MAX_SAMPLES_PER_BATCH)
+            ) {
+                batches += current
+                current = ArrayList()
+                samples = 0
+            }
+            current += group
+            samples += group.size
+        }
+        if (current.isNotEmpty()) batches += current
+        return batches
+    }
 
-        for (record in chunk) {
-            // mapper.map may return null for unsupported subtypes;
-            // TODO: decide whether those should be counted as skipped vs. failed at the sync layer.
-            val mapped = mapper.map(record) ?: continue
+    /**
+     * Map a chunk of write groups into a [Batch]: one HC record per group, plus the fingerprint
+     * of EVERY member sample (all committed together once the insert is confirmed). Groups the
+     * mapper cannot build (null — e.g. no valid samples) are dropped and their members are not
+     * fingerprinted, so they stay eligible on a later import.
+     */
+    private fun buildBatch(index: Int, chunk: List<List<AppleHealthRecord>>): Batch {
+        val hcRecords = ArrayList<Record>(chunk.size)
+        val source = ArrayList<AppleHealthRecord>()
+        val fingerprints = ArrayList<Pair<String, AppleHealthRecord>>()
+
+        for (group in chunk) {
+            val mapped = mapper.mapGroup(group) ?: continue
             hcRecords += mapped
-            source += record
-            // Pair the precomputed hash with its record; FingerprintEngine.persist() builds the
-            // Room entity (and stamps syncedAt) once the batch write is confirmed.
-            fingerprints += fingerprintEngine.fingerprint(record) to record
+            source += group
+            // Pair each precomputed hash with its record; FingerprintEngine.persist() builds the
+            // Room entities (and stamps syncedAt) once the batch write is confirmed.
+            group.forEach { fingerprints += fingerprintEngine.fingerprint(it) to it }
         }
 
         return Batch(
@@ -237,6 +266,9 @@ class HealthConnectWriter(
     companion object {
         /** Health Connect rejects single inserts larger than 500 records. */
         const val BATCH_SIZE: Int = 500
+
+        /** Cap on source samples per insert, so grouped series keep each IPC payload small. */
+        const val MAX_SAMPLES_PER_BATCH: Int = 5_000
 
         const val STATUS_SUCCESS: String = "SUCCESS"
         const val STATUS_PARTIAL: String = "PARTIAL"

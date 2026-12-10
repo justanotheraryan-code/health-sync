@@ -249,20 +249,23 @@ class AppleHealthParser {
             return null
         }
 
+        val rawValue = parser.getAttributeValue(null, ATTR_VALUE)
         val record = AppleHealthRecord(
             type = dataType,
             startDate = start,
             endDate = end,
             sourceName = parser.getAttributeValue(null, ATTR_SOURCE_NAME).orEmpty(),
             sourceVersion = parser.getAttributeValue(null, ATTR_SOURCE_VERSION),
-            value = parser.getAttributeValue(null, ATTR_VALUE)?.toDoubleOrNull(),
+            value = rawValue?.toDoubleOrNull(),
             unit = parser.getAttributeValue(null, ATTR_UNIT),
             device = parser.getAttributeValue(null, ATTR_DEVICE),
+            // Category samples (sleep) carry an identifier string, not a number — keep it so the
+            // mapper can rebuild sleep stages instead of writing one flat session per sample.
+            categoryValue = if (dataType == HealthDataType.SLEEP) rawValue else null,
         )
 
         // Drain any children (MetadataEntry, HeartRateVariabilityMetadataList, etc.). The MVP does
         // not retain record metadata, so we discard them without allocation.
-        // TODO(v1.1): capture sleep-stage MetadataEntry values to refine SleepSessionRecord stages.
         skipToEndOfElement(parser, TAG_RECORD)
         return record
     }

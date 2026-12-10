@@ -4,6 +4,8 @@ import androidx.health.connect.client.HealthConnectClient
 import androidx.health.connect.client.records.Record
 import com.healthbridge.fingerprint.FingerprintEngine
 import com.healthbridge.parser.AppleHealthRecord
+import com.healthbridge.parser.HealthDataType
+import kotlin.coroutines.cancellation.CancellationException
 
 /**
  * Writes NEW Apple Health records into Google Health Connect, batched to respect the
@@ -73,12 +75,14 @@ class HealthConnectWriter(
 
         var written = 0
         var failed = 0
+        val writtenByType = LinkedHashMap<HealthDataType, Int>()
 
         records.chunked(BATCH_SIZE).forEachIndexed { chunkIndex, chunk ->
             val batch = buildBatch(chunkIndex, chunk)
             val ok = writeBatch(batch)
             if (ok) {
                 written += batch.hcRecords.size
+                batch.tallyInto(writtenByType)
             } else {
                 failed += batch.source.size
                 failedBatches += batch
@@ -89,7 +93,8 @@ class HealthConnectWriter(
         return WriteResult(
             written = written,
             failed = failed,
-            status = statusFor(written = written, failed = failed)
+            status = statusFor(written = written, failed = failed),
+            writtenByType = writtenByType,
         )
     }
 
@@ -115,11 +120,13 @@ class HealthConnectWriter(
         val total = toRetry.sumOf { it.source.size }
         var written = 0
         var failed = 0
+        val writtenByType = LinkedHashMap<HealthDataType, Int>()
 
         toRetry.forEach { batch ->
             val ok = writeBatch(batch)
             if (ok) {
                 written += batch.hcRecords.size
+                batch.tallyInto(writtenByType)
             } else {
                 failed += batch.source.size
                 failedBatches += batch
@@ -130,7 +137,8 @@ class HealthConnectWriter(
         return WriteResult(
             written = written,
             failed = failed,
-            status = statusFor(written = written, failed = failed)
+            status = statusFor(written = written, failed = failed),
+            writtenByType = writtenByType,
         )
     }
 
@@ -141,6 +149,11 @@ class HealthConnectWriter(
     fun pendingRetryCount(): Int = failedBatches.sumOf { it.source.size }
 
     // region internals
+
+    /** Adds this (confirmed-written) batch's per-type record counts into [into]. */
+    private fun Batch.tallyInto(into: MutableMap<HealthDataType, Int>) {
+        for (record in source) into[record.type] = (into[record.type] ?: 0) + 1
+    }
 
     /**
      * Map a source chunk into a [Batch], pairing each HC record with its fingerprint entity so
@@ -195,6 +208,11 @@ class HealthConnectWriter(
             // are deduped out of future imports.
             fingerprintEngine.persist(batch.fingerprints)
             true
+        } catch (e: CancellationException) {
+            // The collecting scope was cancelled (user left the screen). This is NOT a batch
+            // failure: propagate so the whole write stops instead of marching through the
+            // remaining batches and queuing them all as "failed".
+            throw e
         } catch (t: Throwable) {
             // TODO: route through SyncLogger so failed batches are observable in Sync History.
             //  Intentionally swallow here (returning false) so a partial failure is recoverable
@@ -233,9 +251,12 @@ class HealthConnectWriter(
  * @param failed  number of source records that could not be written (queued for retry).
  * @param status  terminal status: [HealthConnectWriter.STATUS_SUCCESS],
  *                [HealthConnectWriter.STATUS_PARTIAL], or [HealthConnectWriter.STATUS_FAILED].
+ * @param writtenByType per-type breakdown of [written].
  */
 data class WriteResult(
     val written: Int,
     val failed: Int,
-    val status: String
+    val status: String,
+    /** Confirmed-written record counts per type (only batches HC acknowledged are counted). */
+    val writtenByType: Map<HealthDataType, Int> = emptyMap(),
 )

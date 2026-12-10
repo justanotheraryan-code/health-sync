@@ -11,7 +11,10 @@ import com.healthbridge.parser.HealthDataType
 import com.healthbridge.parser.SyncSession
 import com.healthbridge.sync.SyncEngine
 import com.healthbridge.sync.SyncProgress
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
@@ -35,20 +38,20 @@ import kotlinx.coroutines.launch
  * nav tears down/rebuilds composables between Processing and Delta, which would cancel a suspended
  * collector. Splitting the phases survives that.
  *
- * AVAILABILITY: phase 1 needs NO Health Connect client (pure parse + dedupe), so the engine builds
- * its [HealthConnectClient] LAZILY — analyze works even when Health Connect is unavailable, and the
+ * AVAILABILITY: phase 1 needs NO Health Connect client (pure parse + dedupe), so the engine obtains
+ * its [HealthConnectClient] LAZILY via a provider — analyze works even when Health Connect is unavailable, and the
  * client is only created when [confirmWrite] runs. Callers should gate [confirmWrite] on
  * `HealthConnectManager.isAvailable && hasAllPermissions()`.
  */
 class SyncViewModel(app: Application) : AndroidViewModel(app) {
 
-    // Engine is built lazily so constructing the HealthConnectClient (which throws when the HC SDK is
-    // unavailable) is deferred until the write phase actually needs it. Phase 1 (analyze) never
-    // touches the client.
+    // The engine itself is cheap to build; it is the HealthConnectClient that throws when the HC
+    // SDK is unavailable. The engine only invokes this provider when the write phase first needs
+    // its writer, so phase 1 (analyze) works on devices without Health Connect.
     private val engine: SyncEngine by lazy {
         SyncEngine(
             context = app,
-            hcClient = HealthConnectClient.getOrCreate(app),
+            hcClientProvider = { HealthConnectClient.getOrCreate(app) },
         )
     }
 
@@ -67,45 +70,69 @@ class SyncViewModel(app: Application) : AndroidViewModel(app) {
     private var sourceFilename: String = "export.zip"
     private var startedAt: Long = 0L
 
+    /** The in-flight phase-1 job, so Cancel / a new import can actually stop it. */
+    private var analyzeJob: Job? = null
+
     /** Number of NEW records computed by phase 1 (for screens that show it). */
     val newRecordCount: Int get() = newRecords.size
 
     /**
-     * Phase 1 — launches [SyncEngine.runAnalyze] for the Processing UI and, in parallel work,
-     * obtains the concrete NEW records via the suspend [SyncEngine.analyze] so phase 2 can write
-     * exactly what was analyzed.
+     * Phase 1 — runs [SyncEngine.analyze] once: its progress callback streams live stage updates
+     * (including the running "records scanned" count) into [progress] for the Processing UI, and
+     * its result caches the concrete NEW records so phase 2 writes exactly what was analyzed.
      *
      * Idempotent on recompose: re-invoking with the same [uri] while a run is already in flight (or
      * completed) is a no-op, so a Processing recomposition won't restart the pipeline.
      */
     fun startAnalyze(uri: Uri, enabled: Set<HealthDataType>) {
-        // Guard against recompose-triggered restarts of the same analyze.
-        if (_progress.value != null && lastUri == uri) return
+        // Guard against recompose-triggered restarts of the same analyze — but DO allow re-running
+        // the same file after a failure (otherwise a retry with the same pick would be a no-op).
+        val current = _progress.value
+        if (lastUri == uri && current != null && current !is SyncProgress.Failed) return
+
+        // Never let two analyze passes race to publish into the same progress/records state.
+        analyzeJob?.cancel()
+        _progress.value = null
+        _delta.value = null
+        newRecords = emptyList()
 
         lastUri = uri
         enabledTypes = enabled
 
-        viewModelScope.launch {
+        analyzeJob = viewModelScope.launch {
             // Drive the analyze result (delta + records) from the suspend entry point; this also
             // gives us sourceFilename + startedAt for an honest cross-phase duration.
-            runCatching { engine.analyze(uri, enabled) }
-                .onSuccess { result ->
-                    newRecords = result.newRecords
-                    sourceFilename = result.sourceFilename
-                    startedAt = result.startedAt
-                    _delta.value = result.delta
-
-                    // Replay the phase-1 progress lifecycle for the Processing stepper. We emit the
-                    // coarse markers here (rather than collecting runAnalyze separately) so the
-                    // cached records and the UI advance from one authoritative pass.
-                    _progress.value = SyncProgress.Unpacking(100)
-                    _progress.value = SyncProgress.Deduplicating(known = result.delta.scannedTotal)
-                    _progress.value = SyncProgress.DeltaReady(result.delta)
+            try {
+                val result = engine.analyze(uri, enabled) { p ->
+                    // Hold DeltaReady back until the records are cached below: the Processing
+                    // screen navigates to Delta on DeltaReady, and Delta must see a consistent VM.
+                    // isActive: a just-cancelled pass must not publish a stale tick over a new one.
+                    if (p !is SyncProgress.DeltaReady && isActive) _progress.value = p
                 }
-                .onFailure { t ->
-                    _progress.value = SyncProgress.Failed(t.message ?: "Unknown import error")
-                }
+                newRecords = result.newRecords
+                sourceFilename = result.sourceFilename
+                startedAt = result.startedAt
+                _delta.value = result.delta
+                _progress.value = SyncProgress.DeltaReady(result.delta)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                _progress.value = SyncProgress.Failed(t.message ?: "Unknown import error")
+            }
         }
+    }
+
+    /**
+     * Stops an in-flight phase 1 (the Processing screen's Cancel). viewModelScope outlives the
+     * screen, so popping the back stack alone would leave the unzip/parse running in the background.
+     */
+    fun cancelAnalyze() {
+        analyzeJob?.cancel()
+        analyzeJob = null
+        _progress.value = null
+        _delta.value = null
+        newRecords = emptyList()
+        lastUri = null
     }
 
     /** Alias of [startAnalyze] for callers that prefer the contract's named `start`. */
@@ -118,26 +145,37 @@ class SyncViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun confirmWrite() {
         viewModelScope.launch {
+            val runStartedAt = if (startedAt != 0L) startedAt else System.currentTimeMillis()
+            val skipped = _delta.value?.skippedTotal ?: 0
+
             if (newRecords.isEmpty()) {
-                // Zero-delta: nothing to write. Emit an empty Done so Writing settles into success.
-                _progress.value = SyncProgress.Done(
+                // Zero-delta: nothing to write and no Health Connect needed. Still record the run
+                // in Sync History, then emit Done so Writing settles into success.
+                val session = try {
+                    engine.logNoChange(sourceFilename, runStartedAt, skipped)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    // Logging is best-effort here; never block the user on a history write.
                     SyncSession(
-                        timestamp = if (startedAt != 0L) startedAt else System.currentTimeMillis(),
+                        timestamp = runStartedAt,
                         sourceFilename = sourceFilename,
                         durationMs = 0L,
                         recordsWritten = emptyMap(),
-                        recordsSkipped = _delta.value?.skippedTotal ?: 0,
+                        recordsSkipped = skipped,
                         status = SyncEngine.STATUS_SUCCESS,
                     )
-                )
+                }
+                _progress.value = SyncProgress.Done(session)
                 return@launch
             }
 
             engine.runWrite(
                 newRecords = newRecords,
                 sourceFilename = sourceFilename,
-                startedAt = if (startedAt != 0L) startedAt else System.currentTimeMillis(),
+                startedAt = runStartedAt,
                 enabled = enabledTypes,
+                skippedCount = skipped,
             ).collect { _progress.value = it }
         }
     }
@@ -154,6 +192,8 @@ class SyncViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Clears all state for a fresh import. */
     fun reset() {
+        analyzeJob?.cancel()
+        analyzeJob = null
         _progress.value = null
         _delta.value = null
         newRecords = emptyList()

@@ -201,8 +201,12 @@ abstract class FingerprintDatabase : RoomDatabase() {
                 FingerprintDatabase::class.java,
                 DB_NAME
             )
-                // TODO: add explicit Migration objects once schema evolves past v1.
-                .fallbackToDestructiveMigration()
+                // Deliberately NOT fallbackToDestructiveMigration(): this DB is the dedup ledger.
+                // Silently wiping it on a schema bump would make every previously-synced record
+                // look new and re-write the user's whole history to Health Connect as duplicates.
+                // Schema changes past v1 MUST ship an explicit Migration (a missing one fails
+                // loudly instead). Only a downgrade (dev/sideload) is allowed to reset.
+                .fallbackToDestructiveMigrationOnDowngrade()
                 .build()
     }
 }

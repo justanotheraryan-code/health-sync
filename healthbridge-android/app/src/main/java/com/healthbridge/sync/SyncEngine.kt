@@ -14,14 +14,14 @@ import com.healthbridge.parser.DeltaResult
 import com.healthbridge.parser.HealthDataType
 import com.healthbridge.parser.SyncSession
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.InputStream
 import java.util.zip.ZipInputStream
+import kotlin.coroutines.cancellation.CancellationException
 
 /**
  * SyncEngine — the orchestrator for the full HealthBridge import pipeline (PRD §3).
@@ -46,14 +46,15 @@ import java.util.zip.ZipInputStream
  *
  * TWO-PHASE GATING (PRD: the user reviews the delta before anything is written):
  *
- *   Phase 1 — [runAnalyze] / [analyze]  : Unpacking → Parsing → Deduplicating → DeltaReady. NO write,
+ *   Phase 1 — [analyze] / [runAnalyze]  : Unpacking → Parsing → Deduplicating → DeltaReady. NO write,
  *             NO Health Connect access required. Works even if Health Connect is unavailable.
  *   Phase 2 — [runWrite]                : Writing → Done. Requires Health Connect + granted permissions
  *             (the writer's [HealthConnectClient] is touched only here).
  *
  * The NEW-records handoff between phases cannot ride the (pinned) [SyncProgress] sealed type, so the
- * caller (SyncViewModel) obtains them from the suspend [analyze] entry point ([AnalyzeResult]) and
- * feeds them back into [runWrite]. The [runImport] convenience method runs both phases back-to-back
+ * caller (SyncViewModel) obtains them from the suspend [analyze] entry point ([AnalyzeResult]) — which
+ * ALSO streams live progress through its callback, so one pass feeds both the UI and the write —
+ * and feeds them back into [runWrite]. The [runImport] convenience method runs both phases back-to-back
  * for non-gated callers/tests.
  *
  * The phases are exposed as cold [Flow]s so the UI (ProcessingScreen / WritingScreen) can render live
@@ -64,20 +65,23 @@ import java.util.zip.ZipInputStream
  */
 class SyncEngine(
     private val context: Context,
-    // The Health Connect client is required so this engine can build a [HealthConnectWriter]. It is
-    // only touched during the write phase, so construct the engine lazily/late (after availability is
-    // confirmed) when used for writing. Analyze-only callers can pass any client.
-    private val hcClient: HealthConnectClient,
+    // Supplies the Health Connect client. It is invoked LAZILY — only when the write phase first
+    // needs the writer — because HealthConnectClient.getOrCreate() throws on devices where Health
+    // Connect is unavailable. Phase 1 (analyze) therefore works without Health Connect.
+    hcClientProvider: () -> HealthConnectClient,
     private val db: FingerprintDatabase = FingerprintDatabase.getInstance(context),
     private val parser: AppleHealthParser = AppleHealthParser(),
     // NOTE: HealthConnectMapper is an `object` (HealthConnectMapper.map(record, workout?)), not a
     //       class — pass the object reference; HealthConnectWriter calls mapper.map(record).
     private val mapper: HealthConnectMapper = HealthConnectMapper,
     private val fingerprintEngine: FingerprintEngine = FingerprintEngine(db.fingerprintDao()),
-    private val writer: HealthConnectWriter =
-        HealthConnectWriter(hcClient, mapper, fingerprintEngine),
+    writerFactory: () -> HealthConnectWriter =
+        { HealthConnectWriter(hcClientProvider(), mapper, fingerprintEngine) },
     private val logger: SyncLogger = SyncLogger(db.syncLogDao()),
 ) {
+
+    /** Built on first use by the write/retry phase — never during analyze. */
+    private val writer: HealthConnectWriter by lazy(writerFactory)
 
     /**
      * Result of the phase-1 [analyze] pass. Carries everything the caller needs to (a) render the
@@ -101,69 +105,90 @@ class SyncEngine(
     // ─────────────────────────────────────────────────────────────────────────────────────────
 
     /**
-     * Phase-1 progress stream: Unpacking → Parsing → Deduplicating → DeltaReady. Terminates at
-     * [SyncProgress.DeltaReady] and does NOT write. On any error emits [SyncProgress.Failed].
+     * Phase 1: Unpacking → Parsing → Deduplicating → DeltaReady, returning the full
+     * [AnalyzeResult] (the delta AND the concrete NEW records to write). Does NOT write and needs
+     * no Health Connect access.
      *
-     * This is collected purely for the Processing UI. The concrete NEW records are obtained
-     * separately via the suspend [analyze] entry point (the pinned [SyncProgress] cannot carry them).
+     * Live progress is reported through [onProgress] as the work happens (the Parsing ticks carry
+     * the running scanned count), so a single pass both drives the Processing UI and produces the
+     * records for [runWrite] — the export is never parsed twice.
      *
-     * @param uri     content Uri of the user-picked Apple Health export ZIP.
-     * @param enabled the set of data types the user has toggled ON.
+     * @param uri        content Uri of the user-picked Apple Health export ZIP.
+     * @param enabled    the set of data types the user has toggled ON.
+     * @param onProgress receives each [SyncProgress] stage update; ends with [SyncProgress.DeltaReady].
+     * @throws Exception on an invalid ZIP or corrupt export.xml (the caller maps it to Failed).
      */
-    fun runAnalyze(uri: Uri, enabled: Set<HealthDataType>): Flow<SyncProgress> = channelFlow {
-        var extractedXml: File? = null
-        try {
-            // ── Stage 1: UNPACK ──────────────────────────────────────────────────────────────
-            send(SyncProgress.Unpacking(0))
-            extractedXml = ZipExtractor.extractExportXml(context, uri) { /* indeterminate; see NOTE */ }
-            send(SyncProgress.Unpacking(100))
-
-            // ── Stage 2: PARSE ───────────────────────────────────────────────────────────────
-            // parser.parse(File, ...) owns the stream lifecycle (opens/reads/closes) and invokes the
-            // suspending onProgress so we can forward Parsing emissions directly into this channel.
-            val parsed = parser.parse(extractedXml, enabled) { scanned, currentType ->
-                // SyncProgress.Parsing.currentType is a String?; pass the enum's displayName so the
-                // Processing mapper can recover it via HealthDataType.entries.firstOrNull { ... }.
-                send(SyncProgress.Parsing(scanned = scanned, currentType = currentType?.displayName))
-            }
-
-            // ── Stage 3: DEDUPLICATE (compute delta) ─────────────────────────────────────────
-            send(SyncProgress.Deduplicating(known = db.fingerprintDao().count()))
-            val (delta, _) = fingerprintEngine.computeDeltaAndNew(parsed, enabled)
-            send(SyncProgress.DeltaReady(delta))
-        } catch (t: Throwable) {
-            send(SyncProgress.Failed(t.message ?: "Unknown import error"))
-        } finally {
-            // SECURITY: the extracted XML must never outlive the parse. Delete unconditionally.
-            extractedXml?.delete()
-        }
-    }.flowOn(Dispatchers.IO)
-
-    /**
-     * Phase-1 (suspend variant): runs Unpacking → Parsing → Deduplicating and returns the full
-     * [AnalyzeResult] — the delta AND the concrete NEW records to write. Does NOT emit progress
-     * (use [runAnalyze] for that). The caller (SyncViewModel) typically collects [runAnalyze] for
-     * the Processing UI and calls this to obtain the records to hand to [runWrite].
-     *
-     * No Health Connect access is required: this is pure parse + dedupe.
-     */
-    suspend fun analyze(uri: Uri, enabled: Set<HealthDataType>): AnalyzeResult {
+    suspend fun analyze(
+        uri: Uri,
+        enabled: Set<HealthDataType>,
+        onProgress: suspend (SyncProgress) -> Unit = {},
+    ): AnalyzeResult = withContext(Dispatchers.IO) {
         val startedAt = System.currentTimeMillis()
         val sourceFilename = resolveDisplayName(uri)
         var extractedXml: File? = null
         try {
-            extractedXml = ZipExtractor.extractExportXml(context, uri) { /* indeterminate */ }
-            val parsed = parser.parse(extractedXml, enabled) { _, _ -> /* progress unused here */ }
+            // ── Stage 1: UNPACK ──────────────────────────────────────────────────────────────
+            onProgress(SyncProgress.Unpacking(0))
+            val xml = ZipExtractor.extractExportXml(context, uri) { /* indeterminate; see NOTE */ }
+            extractedXml = xml
+            onProgress(SyncProgress.Unpacking(100))
+
+            // ── Stage 2: PARSE ───────────────────────────────────────────────────────────────
+            // parser.parse(File, ...) owns the stream lifecycle and calls back every N nodes.
+            // SyncProgress.Parsing.currentType is a String?; pass the enum's displayName so the
+            // Processing mapper can recover it via HealthDataType.entries.firstOrNull { ... }.
+            val parsed = parser.parse(xml, enabled) { scanned, currentType ->
+                onProgress(SyncProgress.Parsing(scanned = scanned, currentType = currentType?.displayName))
+            }
+
+            // ── Stage 3: DEDUPLICATE (compute delta) ─────────────────────────────────────────
+            onProgress(SyncProgress.Deduplicating(known = db.fingerprintDao().count()))
             val (delta, newRecords) = fingerprintEngine.computeDeltaAndNew(parsed, enabled)
-            return AnalyzeResult(
+            onProgress(SyncProgress.DeltaReady(delta))
+
+            AnalyzeResult(
                 delta = delta,
                 newRecords = newRecords,
                 sourceFilename = sourceFilename,
                 startedAt = startedAt,
             )
         } finally {
+            // SECURITY: the extracted XML must never outlive the parse. Delete unconditionally.
             extractedXml?.delete()
         }
+    }
+
+    /**
+     * Phase 1 as a progress-only [Flow] (Unpacking → Parsing → Deduplicating → DeltaReady, or
+     * Failed). Convenience for callers that only render progress; delegates to [analyze].
+     */
+    fun runAnalyze(uri: Uri, enabled: Set<HealthDataType>): Flow<SyncProgress> = channelFlow {
+        try {
+            analyze(uri, enabled) { send(it) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            send(SyncProgress.Failed(t.message ?: "Unknown import error"))
+        }
+    }
+
+    /**
+     * Records a run whose delta was empty ("Nothing new to sync") in the sync log, so Sync History
+     * reflects every import — not only the ones that wrote something. Needs no Health Connect.
+     */
+    suspend fun logNoChange(
+        sourceFilename: String,
+        startedAt: Long,
+        skippedCount: Int,
+    ): SyncSession = withContext(Dispatchers.IO) {
+        SyncSession(
+            timestamp = startedAt,
+            sourceFilename = sourceFilename,
+            durationMs = System.currentTimeMillis() - startedAt,
+            recordsWritten = emptyMap(),
+            recordsSkipped = skippedCount,
+            status = STATUS_SUCCESS,
+        ).also { logger.log(it) }
     }
 
     // ─────────────────────────────────────────────────────────────────────────────────────────
@@ -181,12 +206,14 @@ class SyncEngine(
      * @param sourceFilename for the logged [SyncSession].
      * @param startedAt      epoch millis the whole run started (phase 1), so the logged duration is honest.
      * @param enabled        used only for a belt-and-suspenders re-filter via [DataTypeFilter].
+     * @param skippedCount   records analyze classified as already-synced, recorded on the session.
      */
     fun runWrite(
         newRecords: List<AppleHealthRecord>,
         sourceFilename: String,
         startedAt: Long,
         enabled: Set<HealthDataType>,
+        skippedCount: Int = 0,
     ): Flow<SyncProgress> = channelFlow {
         try {
             // computeDeltaAndNew already restricted to enabled types; this is a redundant safety net
@@ -201,40 +228,21 @@ class SyncEngine(
                 trySend(SyncProgress.Writing(written = written, total = t))
             }
 
-            // Per-type write tally for the session summary. The writer drops records whose mapper
-            // returns null, but for the MVP we attribute the confirmed-written count proportionally
-            // by source type (mapper.map is null only for true edge cases). We report the actual
-            // written total against the types present in the input.
-            val writtenByType = linkedMapOf<String, Int>()
-            if (result.written > 0) {
-                // Distribute by type using the confirmed-written prefix (records are written in
-                // input order, batch by batch), which keeps the per-type counts faithful even on
-                // a partial write.
-                toWrite.take(result.written)
-                    .groupingBy { it.type.name }
-                    .eachCount()
-                    .forEach { (type, n) -> writtenByType[type] = n }
-            }
-
-            val status = when (result.status) {
-                HealthConnectWriter.STATUS_SUCCESS -> STATUS_SUCCESS
-                HealthConnectWriter.STATUS_PARTIAL -> STATUS_PARTIAL
-                else -> STATUS_FAILED
-            }
-
             val session = SyncSession(
                 timestamp = startedAt,
                 sourceFilename = sourceFilename,
                 durationMs = System.currentTimeMillis() - startedAt,
-                recordsWritten = writtenByType,
-                // Skipped count is computed during analyze; the write phase only sees NEW records,
-                // so skipped == 0 from this phase's vantage point.
-                recordsSkipped = 0,
-                status = status,
+                // Exact per-type tally of batches Health Connect confirmed (failed batches in the
+                // middle of the run and mapper-dropped records are correctly excluded).
+                recordsWritten = result.writtenByType.toSessionCounts(),
+                recordsSkipped = skippedCount,
+                status = sessionStatus(result.status),
             )
             logger.log(session)
 
             send(SyncProgress.Done(session))
+        } catch (e: CancellationException) {
+            throw e
         } catch (t: Throwable) {
             send(SyncProgress.Failed(t.message ?: "Unknown write error"))
         }
@@ -256,21 +264,18 @@ class SyncEngine(
                 trySend(SyncProgress.Writing(written = written, total = t))
             }
 
-            val status = when (result.status) {
-                HealthConnectWriter.STATUS_SUCCESS -> STATUS_SUCCESS
-                HealthConnectWriter.STATUS_PARTIAL -> STATUS_PARTIAL
-                else -> STATUS_FAILED
-            }
             val session = SyncSession(
                 timestamp = startedAt,
                 sourceFilename = sourceFilename,
                 durationMs = System.currentTimeMillis() - startedAt,
-                recordsWritten = linkedMapOf(),
+                recordsWritten = result.writtenByType.toSessionCounts(),
                 recordsSkipped = 0,
-                status = status,
+                status = sessionStatus(result.status),
             )
             logger.log(session)
             send(SyncProgress.Done(session))
+        } catch (e: CancellationException) {
+            throw e
         } catch (t: Throwable) {
             send(SyncProgress.Failed(t.message ?: "Unknown retry error"))
         }
@@ -282,28 +287,25 @@ class SyncEngine(
 
     /**
      * Runs the full pipeline (analyze THEN write) in one flow, without the user-confirmation gate.
-     * Retained for non-gated callers and tests; the gated UI uses [runAnalyze] + [runWrite].
+     * Retained for non-gated callers and tests; the gated UI uses [analyze] + [runWrite].
      */
-    fun runImport(uri: Uri, enabled: Set<HealthDataType>): Flow<SyncProgress> = callbackFlow {
-        try {
-            val analysis = analyze(uri, enabled)
-            // Replay coarse phase markers so a non-UI collector still observes the lifecycle.
-            send(SyncProgress.Unpacking(100))
-            send(SyncProgress.Deduplicating(known = db.fingerprintDao().count()))
-            send(SyncProgress.DeltaReady(analysis.delta))
-            runWrite(
-                newRecords = analysis.newRecords,
-                sourceFilename = analysis.sourceFilename,
-                startedAt = analysis.startedAt,
-                enabled = enabled,
-            ).collect { send(it) }
-            close()
+    fun runImport(uri: Uri, enabled: Set<HealthDataType>): Flow<SyncProgress> = channelFlow {
+        val analysis = try {
+            analyze(uri, enabled) { send(it) }
+        } catch (e: CancellationException) {
+            throw e
         } catch (t: Throwable) {
             send(SyncProgress.Failed(t.message ?: "Unknown import error"))
-            close()
+            return@channelFlow
         }
-        awaitClose { /* nothing to release */ }
-    }.flowOn(Dispatchers.IO)
+        runWrite(
+            newRecords = analysis.newRecords,
+            sourceFilename = analysis.sourceFilename,
+            startedAt = analysis.startedAt,
+            enabled = enabled,
+            skippedCount = analysis.delta.skippedTotal,
+        ).collect { send(it) }
+    }
 
     // ─────────────────────────────────────────────────────────────────────────────────────────
     // Internal helpers
@@ -324,6 +326,17 @@ class SyncEngine(
             uri.lastPathSegment ?: "export.zip"
         }
     }
+
+    /** Maps the writer's status constants onto the session/log status constants. */
+    private fun sessionStatus(writerStatus: String): String = when (writerStatus) {
+        HealthConnectWriter.STATUS_SUCCESS -> STATUS_SUCCESS
+        HealthConnectWriter.STATUS_PARTIAL -> STATUS_PARTIAL
+        else -> STATUS_FAILED
+    }
+
+    /** SyncSession stores per-type counts keyed by the enum name (the sync_log JSON format). */
+    private fun Map<HealthDataType, Int>.toSessionCounts(): Map<String, Int> =
+        entries.associateTo(LinkedHashMap<String, Int>()) { (type, n) -> type.name to n }
 
     companion object {
         /** Health Connect insertRecords limit per call. Writes are chunked to this size. */

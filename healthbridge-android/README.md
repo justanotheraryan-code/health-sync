@@ -9,12 +9,11 @@ deduplicates every record against a local fingerprint database, and writes **onl
 records that are new** to Health Connect. Run it again next month and it writes just the
 delta — never a duplicate.
 
-> [!IMPORTANT]
-> **This module is a SCAFFOLD.** The full UI (all 8 screens), navigation, theme, Room
-> schema, package architecture, and public APIs are in place and compile. The *engine
-> internals* — XML parsing, fingerprint hashing/dedup, and the batched Health Connect
-> write — are stubbed with clearly-marked `// TODO` / `TODO("...")`. See
-> [Scaffold status](#scaffold-status).
+> [!NOTE]
+> **The full pipeline is implemented**: streaming XML parse → SHA-256 fingerprint dedup →
+> batched Health Connect write, driven by a two-phase `SyncViewModel` (analyze → user
+> confirms → write). Remaining `// TODO(v1.1)` items are GPS routes, sleep stages and true
+> unzip-%. See [Implementation status](#implementation-status).
 
 The interactive, fully-clickable design source of truth lives in the sibling
 [`../web-prototype`](../web-prototype) — open its `index.html` to walk every screen and
@@ -140,6 +139,14 @@ The contract every layer speaks is defined once in
 `RoutePoint`, `DeltaRow`, `DeltaResult`, and `SyncSession`. Do not redefine these
 elsewhere.
 
+### Fingerprint format is frozen
+
+The fingerprint payload is `appleType ␀ startDate ␀ endDate ␀ sourceName`, plus
+` <activityType>` (space-separated) for workouts, SHA-256'd as UTF-8. **Changing it re-hashes
+every record**, so every already-synced record would look new and be written to Health Connect
+again. `FingerprintEngineTest` pins the exact hash values; a change there needs a fingerprint DB
+migration, not a test update.
+
 ### Local persistence (Room)
 
 [`fingerprint/FingerprintDatabase.kt`](app/src/main/java/com/healthbridge/fingerprint/FingerprintDatabase.kt)
@@ -196,8 +203,8 @@ cd healthbridge-android
 # Install on a connected device/emulator
 ./gradlew installDebug
 
-# Unit + lint
-./gradlew test lint
+# Unit tests (pure JVM: fingerprint format + dedup) + lint
+./gradlew testDebugUnitTest lint
 ```
 
 > No Gradle wrapper JAR is committed in this scaffold — generate it once with a local
@@ -269,22 +276,22 @@ target is missing**, so do not remove it.
 
 ---
 
-## Scaffold status
+## Implementation status
 
 | Layer                         | Status                                                        |
 |-------------------------------|--------------------------------------------------------------|
 | Theme / design tokens         | ✅ Complete (`ui/theme`)                                      |
 | Component library             | ✅ Complete (`ui/components/HbComponents.kt`)                 |
-| Navigation + all 8 screens    | ✅ UI in place, mock/sample data, state hoisted              |
+| Navigation + all 8 screens    | ✅ Wired to real engine state via a shared `SyncViewModel`    |
 | Shared data model             | ✅ Complete (`parser/AppleHealthRecord.kt`)                  |
-| Room schema + DAOs            | ✅ Declared (`fingerprint/FingerprintDatabase.kt`)           |
+| Room schema + DAOs            | ✅ v1; explicit migrations required (no destructive fallback) |
 | Manifest / permissions        | ✅ Complete (12 HC permissions, rationale targets, no net)   |
-| XML parsing                   | 🟡 `// TODO` — stubbed in `parser/AppleHealthParser.kt`      |
-| Fingerprint hashing + dedup   | 🟡 `// TODO` — stubbed in `fingerprint/FingerprintEngine.kt` |
-| Health Connect write (batched)| 🟡 `// TODO` — stubbed in `healthconnect/HealthConnectWriter.kt` |
-| Sync orchestration            | 🟡 `// TODO` — stubbed in `sync/SyncEngine.kt`               |
-
-Search the source for `TODO` to find every spot where real engine wiring belongs:
+| XML parsing                   | ✅ Streaming `XmlPullParser` (`parser/AppleHealthParser.kt`)  |
+| Fingerprint hashing + dedup   | ✅ Incl. duplicates *within* one export (`FingerprintEngine`) |
+| Health Connect write (batched)| ✅ 500/batch, confirm-then-fingerprint, retry failed batches  |
+| Sync orchestration            | ✅ Live progress, cancellable analyze, error state, sync log  |
+| Unit tests                    | 🟡 Fingerprint/dedup only (`app/src/test`)                   |
+| GPS routes / sleep stages     | ⏭️ v1.1 (`// TODO(v1.1)`)                                    |
 
 ```bash
 grep -rn "TODO" app/src/main/java/com/healthbridge

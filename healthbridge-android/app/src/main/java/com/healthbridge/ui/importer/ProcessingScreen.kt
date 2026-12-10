@@ -3,6 +3,7 @@ package com.healthbridge.ui.importer
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,6 +18,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -29,6 +31,9 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.tooling.preview.Preview
@@ -44,9 +49,11 @@ import com.healthbridge.ui.components.HbChip
 import com.healthbridge.ui.components.HbChipKind
 import com.healthbridge.ui.components.HbScaffold
 import com.healthbridge.ui.components.HbSectionLabel
+import com.healthbridge.ui.components.HbPrimaryButton
 import com.healthbridge.ui.components.HbTextButton
 import com.healthbridge.ui.theme.BackgroundDark
 import com.healthbridge.ui.theme.DividerColor
+import com.healthbridge.ui.theme.ErrorRed
 import com.healthbridge.ui.theme.HealthBridgeTheme
 import com.healthbridge.ui.theme.SurfaceDark
 import com.healthbridge.ui.theme.TealAccent
@@ -98,6 +105,8 @@ private data class ProcessingUiState(
     val currentType: HealthDataType? = null,
     val knownRecordCount: Int = 0,
     val dedupRows: List<DeltaRow> = emptyList(),
+    /** Non-null when the engine reported [SyncProgress.Failed]; the stepper freezes where it stopped. */
+    val errorMessage: String? = null,
 ) {
     /** Resolve the visual state of a given stage relative to the active one. */
     fun stateOf(target: ProcessingStage): StepState = when {
@@ -183,9 +192,16 @@ private fun ProcessingFromEngine(
 
     ProcessingContent(
         ui = ui,
-        // Cancel during analyze: pop back to import. (Analyze runs in viewModelScope; navigating
-        // away simply abandons the in-flight UI — the engine's IO work cancels with the scope.)
-        onCancel = onBack,
+        // Cancel during analyze: stop the job explicitly — it runs in the Activity-scoped
+        // viewModelScope, which outlives this screen — then pop back to import.
+        onCancel = {
+            vm.cancelAnalyze()
+            onBack()
+        },
+        onBackAfterError = {
+            vm.cancelAnalyze()
+            onBack()
+        },
     )
 }
 
@@ -299,9 +315,10 @@ private fun SyncProgress?.toProcessingUiState(previous: ProcessingUiState): Proc
             dedupRows = delta.rows,
         )
 
-        // Writing/Done belong to the next screen; Failed surfaces as a stalled dedup state with no
-        // rows (the engine already emitted the error message into the VM). Keep the prior UI so the
-        // user sees where it stopped.
+        // Freeze the stepper where it stopped and surface the error with a way back.
+        is SyncProgress.Failed -> previous.copy(errorMessage = message)
+
+        // Writing/Done belong to the next screen.
         else -> previous
     }
 
@@ -313,13 +330,22 @@ private fun SyncProgress?.toProcessingUiState(previous: ProcessingUiState): Proc
 private fun ProcessingContent(
     ui: ProcessingUiState,
     onCancel: () -> Unit,
+    onBackAfterError: () -> Unit = onCancel,
 ) {
+    val failed = ui.errorMessage != null
     // Cancel is offered only while the (cheap, abortable) unpack stage is live.
-    val showCancel = ui.stage == ProcessingStage.UNPACKING
+    val showCancel = !failed && ui.stage == ProcessingStage.UNPACKING
 
     HbScaffold(
         title = "Processing",
-        footer = if (showCancel) {
+        footer = if (failed) {
+            {
+                HbPrimaryButton(
+                    text = "Choose another file",
+                    onClick = onBackAfterError,
+                )
+            }
+        } else if (showCancel) {
             {
                 HbTextButton(
                     text = "Cancel",
@@ -339,6 +365,11 @@ private fun ProcessingContent(
             fontSize = 14.sp,
         )
         Spacer(Modifier.height(24.dp))
+
+        ui.errorMessage?.let { message ->
+            ProcessingError(message)
+            Spacer(Modifier.height(24.dp))
+        }
 
         // --- Stage 1: Unpacking ---------------------------------------------
         StepNode(
@@ -377,6 +408,55 @@ private fun ProcessingContent(
         }
 
         Spacer(Modifier.height(24.dp))
+    }
+}
+
+/**
+ * Inline failure banner (corrupt/truncated export.xml, unreadable ZIP, I/O error). Announced as a
+ * polite live region so TalkBack users hear why processing stopped.
+ */
+@Composable
+private fun ProcessingError(message: String) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(ErrorRed.copy(alpha = 0.10f))
+            .border(1.dp, ErrorRed.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
+            .semantics { liveRegion = LiveRegionMode.Polite }
+            .padding(16.dp),
+        verticalAlignment = Alignment.Top,
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.ErrorOutline,
+            contentDescription = null,
+            tint = ErrorRed,
+            modifier = Modifier.size(20.dp),
+        )
+        Spacer(Modifier.width(12.dp))
+        Column {
+            Text(
+                text = "Couldn't process this export",
+                color = TextPrimary,
+                fontFamily = FontFamily.Default,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 14.sp,
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = message,
+                color = TextSecondary,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 13.sp,
+            )
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = "Nothing was written to Health Connect. Re-export from the iPhone Health app and try again.",
+                color = TextSecondary,
+                fontFamily = FontFamily.Default,
+                fontSize = 13.sp,
+            )
+        }
     }
 }
 

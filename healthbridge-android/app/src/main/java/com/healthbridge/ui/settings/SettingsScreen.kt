@@ -91,7 +91,7 @@ private val SampleSettings = SettingsUiState(
 )
 
 /** User-facing app version. Not part of the VM state; rendered as a constant in [AboutCard]. */
-private const val APP_VERSION = "1.0.0"
+private const val APP_VERSION = "1.1.0"
 
 // ===========================================================================
 // Screen

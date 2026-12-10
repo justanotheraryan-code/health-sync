@@ -12,8 +12,9 @@ delta — never a duplicate.
 > [!NOTE]
 > **The full pipeline is implemented**: streaming XML parse → SHA-256 fingerprint dedup →
 > batched Health Connect write, driven by a two-phase `SyncViewModel` (analyze → user
-> confirms → write). Remaining `// TODO(v1.1)` items are GPS routes, sleep stages and true
-> unzip-%. See [Implementation status](#implementation-status).
+> confirms → write). Remaining `// TODO(v1.1)` items are GPS routes and true
+> unzip-%. Every push is compiled and unit-tested by
+> [CI](../.github/workflows/android.yml). See [Implementation status](#implementation-status).
 
 The interactive, fully-clickable design source of truth lives in the sibling
 [`../web-prototype`](../web-prototype) — open its `index.html` to walk every screen and
@@ -64,8 +65,8 @@ state before touching the native code.
 |----------------------|----------------------------------------------|---------------------------------|
 | `WORKOUT`            | `HKWorkoutActivityType`*                     | `ExerciseSessionRecord`         |
 | `STEPS`              | `HKQuantityTypeIdentifierStepCount`          | `StepsRecord`                   |
-| `HEART_RATE`         | `HKQuantityTypeIdentifierHeartRate`          | `HeartRateRecord`               |
-| `SLEEP`              | `HKCategoryTypeIdentifierSleepAnalysis`      | `SleepSessionRecord`            |
+| `HEART_RATE`         | `HKQuantityTypeIdentifierHeartRate`          | `HeartRateRecord` (hourly series, ≤500 samples) |
+| `SLEEP`              | `HKCategoryTypeIdentifierSleepAnalysis`      | `SleepSessionRecord` (one per night, with stages) |
 | `ACTIVE_ENERGY`      | `HKQuantityTypeIdentifierActiveEnergyBurned` | `ActiveCaloriesBurnedRecord`    |
 | `RESTING_HEART_RATE` | `HKQuantityTypeIdentifierRestingHeartRate`   | `RestingHeartRateRecord`        |
 | `VO2_MAX`            | `HKQuantityTypeIdentifierVO2Max`             | `Vo2MaxRecord`                  |
@@ -118,6 +119,7 @@ app/src/main/java/com/healthbridge/
 │   └── FingerprintDatabase.kt       #   Room DB: fingerprints + sync_log, DAOs, @Database
 │
 ├── healthconnect/                   # Health Connect integration
+│   ├── RecordGrouping.kt            #   samples → write groups (sleep sessions, HR series)
 │   ├── HealthConnectManager.kt      #   client, availability, permissions
 │   ├── HealthConnectMapper.kt       #   AppleHealthRecord → HC Record
 │   └── HealthConnectWriter.kt       #   batched (500) insert + confirm-then-fingerprint
@@ -288,10 +290,11 @@ target is missing**, so do not remove it.
 | Manifest / permissions        | ✅ Complete (12 HC permissions, rationale targets, no net)   |
 | XML parsing                   | ✅ Streaming `XmlPullParser` (`parser/AppleHealthParser.kt`)  |
 | Fingerprint hashing + dedup   | ✅ Incl. duplicates *within* one export (`FingerprintEngine`) |
-| Health Connect write (batched)| ✅ 500/batch, confirm-then-fingerprint, retry failed batches  |
+| Health Connect write (batched)| ✅ Grouped (sleep/HR), ≤500 records & ≤5k samples per batch, confirm-then-fingerprint, retry |
 | Sync orchestration            | ✅ Live progress, cancellable analyze, error state, sync log  |
-| Unit tests                    | 🟡 Fingerprint/dedup only (`app/src/test`)                   |
-| GPS routes / sleep stages     | ⏭️ v1.1 (`// TODO(v1.1)`)                                    |
+| Unit tests + CI               | ✅ Fingerprint, dedup, grouping, delta preview; GitHub Actions builds the APK |
+| Sleep stages                  | ✅ Rebuilt from Apple's per-stage samples                      |
+| GPS routes                    | ⏭️ See [ROADMAP.md](../ROADMAP.md)                             |
 
 ```bash
 grep -rn "TODO" app/src/main/java/com/healthbridge

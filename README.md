@@ -4,46 +4,36 @@
 
 # HealthBridge
 
-**Mirror your Apple Health data to Google Health Connect — on-device, no account, no cloud.**
+**Move your Apple Health history to Google Health Connect, on your Android phone.
+No account, no cloud, no duplicates.**
 
-`Android` · `Kotlin / Jetpack Compose` · `Health Connect` · `100% offline`
+[![Android CI](https://github.com/justanotheraryan-code/health-sync/actions/workflows/android.yml/badge.svg)](https://github.com/justanotheraryan-code/health-sync/actions/workflows/android.yml)
+&nbsp;`v1.1.0` · `Kotlin` · `Jetpack Compose` · `Health Connect` · `offline by design`
 
-[**▶ Try the live prototype**](https://justanotheraryan-code.github.io/health-sync/) &nbsp;·&nbsp; [Web prototype](web-prototype/) &nbsp;·&nbsp; [Android scaffold](healthbridge-android/) &nbsp;·&nbsp; [PRD](healthbridge-prd.md)
+[**▶ Try the live prototype**](https://justanotheraryan-code.github.io/health-sync/) ·
+[Changelog](CHANGELOG.md) · [Roadmap](ROADMAP.md) · [Android app](healthbridge-android/) · [PRD](healthbridge-prd.md)
 
 </div>
 
 ---
 
-## What it is
+## Why
 
-If you record workouts on an iPhone/Apple Watch but live on Android, your health history is
-stranded. **HealthBridge** closes that gap without a subscription or a cloud middleman:
+If you track workouts on an iPhone or Apple Watch but use an Android phone day to day, your health
+history is stuck on the iPhone. Existing bridges need subscriptions, a cloud middleman, or both.
 
-1. On your iPhone, export your data (**Health app → Profile → Export All Health Data** → a `.zip`).
-2. Transfer the `.zip` to your Android phone.
-3. HealthBridge parses it, **deduplicates** against a local fingerprint database, and writes
-   **only the new records** to Google Health Connect — from where Google Fit, Garmin Connect,
-   and any Health-Connect-aware app can read them.
+HealthBridge does it on the phone instead:
 
-No backend. No accounts. No internet permission. Everything runs on the device.
+1. **iPhone:** Health app → profile picture → **Export All Health Data**. This gives you a `.zip`.
+2. Move the `.zip` to your Android phone.
+3. **HealthBridge** reads it, shows exactly what's new, and writes **only the new records** to
+   Health Connect. From there, Google Fit, Garmin Connect, and other Health Connect apps can read them.
 
----
-
-## This repository contains two things
-
-| | What | Status |
-|---|---|---|
-| 🟢 **[`web-prototype/`](web-prototype/)** | A fully interactive, installable **PWA** of all 8 screens. Real flow, real dedup logic, runs in any browser. | **Done & testable now** |
-| 🧱 **[`healthbridge-android/`](healthbridge-android/)** | The native **Kotlin / Jetpack Compose** app — theme, navigation, Compose screens, a **streaming XML parser**, **Room** fingerprint DB, **Health Connect** mapping/writing, and the `SyncEngine` flow wired to a `ViewModel` + SAF file picker + permission flow. | **Implemented** (full pipeline; pending `./gradlew assembleDebug` verification in Android Studio) |
-
-The prototype is the **design + interaction source of truth**; the Android module is the real
-codebase, scaffolded to match it screen-for-screen.
-
----
+Re-import next month and only that month's new records are written. Nothing is ever written twice.
 
 ## Screens
 
-| Onboarding | Home | Import — validation |
+| Onboarding | Home | Import |
 |---|---|---|
 | ![Onboarding](docs/screenshots/01-onboarding.png) | ![Home](docs/screenshots/02-home.png) | ![Import validation](docs/screenshots/03-import-validation.png) |
 
@@ -51,130 +41,118 @@ codebase, scaffolded to match it screen-for-screen.
 |---|---|---|
 | ![Processing](docs/screenshots/04-processing.png) | ![Delta Review](docs/screenshots/05-delta-review.png) | ![Writing](docs/screenshots/06-writing.png) |
 
-| Nothing-new (dedup) | Settings |
+| Nothing new | Settings |
 |---|---|
 | ![Nothing new](docs/screenshots/07-nothing-new.png) | ![Settings](docs/screenshots/08-settings.png) |
 
----
+## Try it
 
-## Try it in 30 seconds
+| Option | How |
+|---|---|
+| **Web prototype** (any device) | Open **https://justanotheraryan-code.github.io/health-sync/** and choose *Add to Home Screen*. It runs offline, with the full flow and real dedup logic on sample data. |
+| **Android debug APK** | Open the latest green [Android CI run](https://github.com/justanotheraryan-code/health-sync/actions/workflows/android.yml), download the `healthbridge-debug-apk` artifact, then `adb install -r app-debug.apk`. Needs Health Connect (built in on Android 14+, a Play Store app on Android 9–13). |
+| **Build from source** | See [Development](#development). |
 
-### Online (easiest)
-Open **https://justanotheraryan-code.github.io/health-sync/** on your phone, then **Add to Home
-Screen** — it installs as a standalone app and runs offline.
+**Try the dedup in the prototype:** import `apple_health_export.zip` and write it. Import the
+same file again and you get *"Nothing new to sync"*. Then import `export_2026-06-10.zip` and only
+the 383 new records are offered.
 
-### Locally
-```bash
-git clone https://github.com/justanotheraryan-code/health-sync.git
-cd health-sync/web-prototype
-open index.html      # macOS — or just double-click it / drag into a browser
-```
-
-### Feel the core value (deduplication)
-1. **Import Apple Health Export** → choose `apple_health_export.zip` → **Start processing** →
-   watch the 3-stage pipeline → **Write to Health Connect**. That's a first full sync (~125k records).
-2. Import the **same** file again → *"Nothing new to sync."* — every record is recognized as already-synced.
-3. Import `export_2026-06-10.zip` (a newer export) → a **partial delta** of 383 new records; the rest skipped.
-4. `vacation_photos.zip` → an inline **validation error** (it's not a Health export).
-
-> The dedup is real, not scripted: a per-type fingerprint count is kept and
-> `delta = fileTotal − alreadySynced` is computed on every import — the same logic the Room
-> fingerprint DB uses on-device.
-
----
-
-## Design language
-
-Faithful to the PRD's tokens — a precision instrument, not a wellness app:
-
-- **Color** — deep navy → near-black surfaces with a single electric-teal accent `#00D4B8`
-- **Type** — monospace for every data value; sans (Inter) for labels
-- **No shadows** anywhere — elevation is expressed purely through surface-color steps
-- **Radii** 12 / 8 / 4 dp · **4-dp spacing grid** · shared-axis screen transitions
-- **Accessibility (WCAG AA)** — focus-trapped dialogs (ported from **MUI's** `FocusTrap`),
-  focus management + live-region announcements on navigation, semantic headings/landmarks,
-  `role=switch` toggles, visible focus rings, ≥44px targets, AA contrast — all verified headlessly
-
-Tokens live in [`web-prototype/styles.css`](web-prototype/styles.css) (`:root`) and
-[`healthbridge-android/.../ui/theme/Color.kt`](healthbridge-android/app/src/main/java/com/healthbridge/ui/theme/) — kept identical.
-
----
-
-## The on-device pipeline
+## How it works
 
 ```
-.zip ─▶ ZipExtractor ─▶ XmlStreamParser ─▶ FingerprintEngine ─▶ DataTypeFilter
-                         (SAX, streaming)   (SHA-256 dedup)      (toggles + unsupported)
-        ─▶ HealthConnectMapper ─▶ HealthConnectWriter ─▶ SyncLogger
-           (Apple → HC records)   (batches of 500)        (Room sync_log)
+export.zip ─▶ Unzip ─▶ Stream-parse ─▶ Fingerprint dedup ─▶ Delta Review ─▶ Group ─▶ Write (batched) ─▶ Sync log
+              (cache,   (XmlPull, no    (SHA-256 per         (you confirm;    (sleep → sessions,   (≤500 records,
+              deleted    DOM)            sample, Room          nothing is       HR → series,         fingerprints saved
+              after)                     ledger)               written yet)     else 1:1)            only after HC confirms)
 ```
 
-**Supported data types (MVP):** Workouts · Steps · Heart Rate · Sleep · Active Energy ·
-Resting Heart Rate · VO₂ Max.
+**Two phases, one gate.** *Analyze* (unzip → parse → dedup) needs no Health Connect access and
+writes nothing. *Write* starts only when you tap **Write to Health Connect**.
 
-**Fingerprint** = SHA-256 of `type + startDate + endDate + sourceName` (values/calories are
-deliberately excluded, so later edits don't create duplicates). A fingerprint is stored **only
-after** Health Connect confirms the batch write.
+**Dedup you can trust.**
+- Every Apple sample gets a SHA-256 fingerprint of `type + start + end + source`, plus the
+  workout type for workouts. Values aren't included, so an edited sample doesn't count as new.
+- A fingerprint is saved **only after Health Connect confirms the batch**. A crash or failed
+  batch never marks unwritten data as synced, and failed batches can be retried on their own.
+- Records repeated inside one export are written once.
+- The fingerprint format is **frozen** and pinned by unit tests. Changing it would make every
+  past record look new.
 
----
+### Supported data
 
-## Building the Android app
+| Data | Apple type | Written to Health Connect as |
+|---|---|---|
+| Workouts | `HKWorkoutActivityType*` | `ExerciseSessionRecord` (type mapped: run, bike, swim, walk, yoga, HIIT, strength, other) |
+| Steps | `StepCount` | `StepsRecord` |
+| Heart rate | `HeartRate` | `HeartRateRecord` **series**: one per source per hour, ≤ 500 samples |
+| Sleep | `SleepAnalysis` | `SleepSessionRecord` **with stages**: one per night (Core → Light, Deep, REM, Awake) |
+| Active energy | `ActiveEnergyBurned` | `ActiveCaloriesBurnedRecord` |
+| Resting heart rate | `RestingHeartRate` | `RestingHeartRateRecord` |
+| VO₂ max | `VO2Max` | `Vo2MaxRecord` |
 
-> The pipeline is fully implemented (parser → fingerprint dedup → Health Connect write, wired to a
-> `SyncViewModel` + SAF picker + permission flow). Only GPS `WorkoutRoute → ExerciseRoute` and true
-> unzip-percent remain as deferred `// TODO`s. To produce an installable **APK/AAB**:
+Each type can be turned off in Settings. Turned-off types are skipped while parsing, so they are
+never fingerprinted or written.
 
-```bash
-# Requires Android Studio (Hedgehog+) or the Android SDK + a JDK 17
-cd healthbridge-android
-# generate the Gradle wrapper jar once (not committed):
-gradle wrapper --gradle-version 8.2
-./gradlew assembleDebug        # → app/build/outputs/apk/debug/app-debug.apk
-# then: adb install -r app/build/outputs/apk/debug/app-debug.apk
-```
+## Privacy
 
-Open `healthbridge-android/` directly in Android Studio to run on a device/emulator with
-Health Connect installed. See [`healthbridge-android/README.md`](healthbridge-android/README.md).
+- **No `INTERNET` permission.** The app has no way to send data off the phone.
+- No accounts, analytics, crash SDKs, or telemetry.
+- The extracted `export.xml` lives in the app's cache only while it's being parsed and is deleted
+  afterwards, whether parsing succeeds or fails.
+- The local database holds **hashes and dates only**, never your health values.
+- HealthBridge only **writes** to Health Connect. It is not a health dashboard.
 
----
-
-## Project structure
+## Repository layout
 
 ```
 health-sync/
-├── web-prototype/            # interactive PWA — the testable v1
-│   ├── index.html  styles.css
-│   ├── data.js               # mock Apple Health export + dedup/state engine
-│   ├── app.js  screens.js  icons.js
-│   ├── manifest.webmanifest  sw.js  icons/
-│   └── selftest.html         # headless end-to-end flow assertion
-├── healthbridge-android/     # native Kotlin/Compose scaffold
-│   └── app/src/main/java/com/healthbridge/{ui,parser,fingerprint,healthconnect,sync}
+├── healthbridge-android/          Native app (Kotlin, Compose, Room, Health Connect)
+│   └── app/src/
+│       ├── main/java/com/healthbridge/
+│       │   ├── parser/            Streaming export.xml parser + data model
+│       │   ├── fingerprint/       SHA-256 dedup engine + Room ledger
+│       │   ├── healthconnect/     Grouping, mapping, batched writer, permissions
+│       │   ├── sync/              Two-phase SyncEngine + sync log
+│       │   └── ui/                8 Compose screens + design system
+│       └── test/                  JVM unit tests
+├── web-prototype/                 Installable PWA of all 8 screens (no build step)
 ├── docs/screenshots/
-├── healthbridge-prd.md       # the product spec this is built from
-└── index.html                # redirect → web-prototype/ (for GitHub Pages)
+├── .github/workflows/android.yml  CI: unit tests + debug APK
+├── healthbridge-prd.md            Product spec
+├── CHANGELOG.md · ROADMAP.md
+└── index.html                     GitHub Pages redirect → web-prototype/
 ```
 
----
+## Development
 
-## Privacy & security
+**Requirements:** JDK 17, Android SDK 34, Gradle 8.2. Android Studio Hedgehog or newer bundles
+all three.
 
-- **No `INTERNET` permission** is declared — the app physically cannot phone home.
-- No analytics, no crash SDKs, no telemetry.
-- The fingerprint database stores only **hashes of type + date** — never your health values.
-- Extracted XML lives in `cacheDir` and is deleted immediately after parsing.
+```bash
+cd healthbridge-android
+gradle wrapper --gradle-version 8.2   # once: the wrapper JAR is not committed
+./gradlew testDebugUnitTest           # fingerprint format, dedup, grouping, delta preview
+./gradlew assembleDebug               # → app/build/outputs/apk/debug/app-debug.apk
+```
 
----
+Or open `healthbridge-android/` in Android Studio and run on a device or emulator with Health
+Connect. Every push that touches the app is built and tested by
+[CI](.github/workflows/android.yml), which also uploads the APK.
 
-## Roadmap
+**Ground rules**
+- Don't change `FingerprintEngine.fingerprint()` without a migration plan. `FingerprintEngineTest`
+  will fail, and it should.
+- Room schema changes need an explicit `Migration`. Destructive fallback is disabled on purpose,
+  because a wiped ledger would duplicate the user's whole history.
+- UI uses the shared components in `ui/components/HbComponents.kt` and the tokens in `ui/theme/`.
+  The design language: deep navy surfaces, one teal accent `#00D4B8`, monospace for data, no
+  shadows.
 
-- **MVP** — all 8 screens, the 7 data types above, manual import, fingerprint dedup, sync log, settings.
-- **v1.1** — GPS routes (`WorkoutRoute` → `ExerciseRoute`), in-workout HR intervals, CSV log export.
-- **v2.0** — watch-a-folder auto-import prompts, more data types (SpO₂, BP, weight, body-fat),
-  Garmin/Fitbit export parsers on the same dedup + write pipeline.
+The web prototype has its own headless checks. See [web-prototype/README.md](web-prototype/README.md).
 
----
+## Status & roadmap
 
-<div align="center">
-Built from <a href="healthbridge-prd.md">the HealthBridge PRD</a>. Open source · no accounts · no analytics · on-device.
-</div>
+**v1.1.0** is the first release that CI has compiled and tested. See the [changelog](CHANGELOG.md).
+It still needs testing on a real device with a large real export. Next up, in ranked order, from
+[ROADMAP.md](ROADMAP.md): streaming analyze for 200 MB+ exports, retry accounting, workout
+calories and distance, GPS routes, and CSV export of the sync log.

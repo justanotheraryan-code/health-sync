@@ -1,0 +1,68 @@
+# Builds the HealthBridge Android app and runs its JVM unit tests on every push / PR that touches
+# it. This is the project's only compile check: the repo ships no Gradle wrapper JAR, so the
+# workflow provisions Gradle 8.2 directly (matching gradle-wrapper.properties).
+name: Android CI
+
+on:
+  push:
+    paths:
+      - "healthbridge-android/**"
+      - ".github/workflows/android.yml"
+  pull_request:
+    paths:
+      - "healthbridge-android/**"
+      - ".github/workflows/android.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Unit tests + debug APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: healthbridge-android
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # AGP 8.2 requires JDK 17.
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # Provisions Gradle 8.2 (no wrapper JAR is committed) and caches dependencies.
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.2"
+
+      - name: Unit tests
+        run: gradle --no-daemon --stacktrace testDebugUnitTest
+
+      - name: Assemble debug APK
+        run: gradle --no-daemon --stacktrace assembleDebug
+
+      # Reported but not yet blocking: lint has never been run on this codebase.
+      - name: Android lint (non-blocking)
+        continue-on-error: true
+        run: gradle --no-daemon lintDebug
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports
+          path: healthbridge-android/app/build/reports/
+          if-no-files-found: ignore
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: healthbridge-debug-apk
+          path: healthbridge-android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
